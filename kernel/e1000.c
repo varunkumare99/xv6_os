@@ -93,9 +93,6 @@ e1000_init(uint32 *xregs)
 int
 e1000_transmit(char *buf, int len)
 {
-  //
-  // Your code here.
-  //
   // buf contains an ethernet frame; program it into
   // the TX descriptor ring so that the e1000 sends it. Stash
   // a pointer so that it can be freed after send completes.
@@ -104,21 +101,80 @@ e1000_transmit(char *buf, int len)
   // return -1 on failure (e.g., there is no descriptor available)
   // so that the caller knows to free buf.
   //
+  //next index in TX_RINGER where but needs to be placed
+  acquire(&e1000_lock);
+  uint index = regs[E1000_TDT]; //next index in ring
+  if ((index + 1) % TX_RING_SIZE == regs[E1000_TDH]) {
+    //tx_RING is full
+    release(&e1000_lock);
+    return -1;
+  }
 
-  
+  if (!(tx_ring[index].status & E1000_TXD_STAT_DD)) {
+    //If E1000_TXD_STAT_DD is not set in the descriptor indexed by E1000_TDT,
+    //the E1000 hasn't finished the corresponding previous transmission request,
+    //so return an error.
+    release(&e1000_lock);
+    return -1;
+  }
+  else {
+    //use kfree() to free the last buffer that was transmitted from that descriptor (if there was one).
+    if(tx_ring[index].addr)
+      kfree((void*)(tx_ring[index].addr));
+    tx_ring[index].addr = (uint64)buf;
+    tx_ring[index].length = len;
+    //CMD_RS = 1, so that hardware will set DD bit in status,
+    //ie E1000_TXD_STAT_DD will be set to 1 by hardware
+    //CMD_EOP = 1, end of packet, so that NIC is not waiting for entire packet,
+    //once it knows the end it can send.
+    tx_ring[index].cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+    tx_ring[index].status = 0;
+    regs[E1000_TDT] = (index + 1) % TX_RING_SIZE;
+  }
+  release(&e1000_lock);
   return 0;
 }
 
 static void
 e1000_recv(void)
 {
-  //
-  // Your code here.
-  //
   // Check for packets that have arrived from the e1000
   // Create and deliver a buf for each packet (using net_rx()).
-  //
 
+  //The e1000 can deliver more than one packet per interrupt.
+  //e1000_recv should handle that situation.
+  //E1000_RDH will be incremented by hardware for each packet received.
+  while(true) {
+    acquire(&e1000_lock);
+    uint index = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+
+    if (index == regs[E1000_RDH]) {
+      //rx_RING is full
+      release(&e1000_lock);
+      return;
+    }
+
+    if (rx_ring[index].status & E1000_RXD_STAT_DD) {
+      //E1000_RXD_STAT_DD = 1, new packet available in rx_ring
+      release(&e1000_lock);
+
+      //Deliver the packet buffer to the network stack by calling net_rx().
+      net_rx((char*)rx_ring[index].addr, rx_ring[index].length);
+
+      //Then allocate a new buffer using kalloc() to replace the one just given to net_rx().
+      acquire(&e1000_lock);
+      rx_ring[index].addr = (uint64) kalloc();
+      if (!rx_ring[index].addr) {
+        release(&e1000_lock);
+        panic("e1000");
+      }
+      //Clear the descriptor's status bits to zero.
+      rx_ring[index].status = 0;
+      //Finally, update the E1000_RDT register to be the index of the last ring descriptor processed.
+      regs[E1000_RDT] = index;
+      release(&e1000_lock);
+    }
+  }
 }
 
 void

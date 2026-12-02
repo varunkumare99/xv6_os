@@ -19,6 +19,51 @@ static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 
 static struct spinlock netlock;
 
+# define NUM_OF_PACKETS 16 //We support a buffer of 16 packets for each port, registered via sys_bind
+# define AVAILABLE_PORTS 10 //currently we support 10 ports, for which incoming packets can be queued
+
+int bind_ports[AVAILABLE_PORTS]; //for tracking registered ports, via sys_bind
+
+
+//information stored for each packet
+struct packet {
+  char *buf; //payload
+  int len;   //payload length
+  uint16 sport; //source udp port, needed for sys_recv, did I receive packets from right source port
+  uint32 sip;   //source ip, needed for sys_recv, did I receive packets from right source ip
+};
+
+
+//circular buffer queue for holding the packets
+struct packet_buffer{
+  int head;
+  int tail;
+  struct packet packets[NUM_OF_PACKETS];
+};
+
+//for each port registed via sys_bind, an array is reserved for arrival of packets, upto 16max
+struct packet_buffer buffer_ring[AVAILABLE_PORTS];
+
+static int
+isPortBind(int port) {
+  for (int i = 0; i < AVAILABLE_PORTS; ++i) {
+    if (bind_ports[i] == port) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int
+getBindPortIndex(int port) {
+  for (int i = 0; i < AVAILABLE_PORTS; ++i) {
+    if (bind_ports[i] == port) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 void
 netinit(void)
 {
@@ -34,10 +79,20 @@ netinit(void)
 uint64
 sys_bind(void)
 {
-  //
-  // Your code here.
-  //
-
+  int port;
+  argint(0, &port);
+  //allocate a buffer_ring for port
+  acquire(&netlock);
+  for (int i = 0; i < AVAILABLE_PORTS; ++i) {
+    if (bind_ports[i] == 0) {
+      bind_ports[i] = port;
+      buffer_ring[i].head = 0;
+      buffer_ring[i].tail = 0;
+      release(&netlock);
+      return 0;
+    }
+  }
+  release(&netlock);
   return -1;
 }
 
@@ -49,10 +104,17 @@ sys_bind(void)
 uint64
 sys_unbind(void)
 {
-  //
-  // Optional: Your code here.
-  //
-
+  int port;
+  argint(0, &port);
+  acquire(&netlock);
+  for (int i = 0; i < AVAILABLE_PORTS; ++i) {
+    if (bind_ports[i] == port) {
+      bind_ports[i] = 0;
+      release(&netlock);
+      return 0;
+    }
+  }
+  release(&netlock);
   return 0;
 }
 
@@ -74,10 +136,79 @@ sys_unbind(void)
 uint64
 sys_recv(void)
 {
-  //
-  // Your code here.
-  //
-  return -1;
+  int dport;
+  uint64 src;
+  uint64 sport;
+  uint64 buf;
+  int maxlen;
+  struct proc *p = myproc();
+
+  // recv(int dport, int *src, short *sport, char *buf, int maxlen)
+  // recv stores the sender's information so that it can respond to the correct sender
+  argint(0, &dport);
+  argaddr(1, &src);
+  argaddr(2, &sport);
+  argaddr(3, &buf);
+  argint(4, &maxlen);
+
+  acquire(&netlock);
+  int bindPortIndex = getBindPortIndex(dport);
+  if (bindPortIndex == -1) {
+    return -1;
+  }
+
+  int head = buffer_ring[bindPortIndex].head;
+
+  while(head == buffer_ring[bindPortIndex].tail) {
+    //sleep until packets for this port arrive
+    sleep((void *)&(buffer_ring[bindPortIndex]), &netlock);
+  }
+
+  //copy source ip stored kernel buffer to userspace source ip, so use copyout
+  if(copyout(p->pagetable, src, (char *)&(buffer_ring[bindPortIndex].packets[head].sip), 4) < 0){
+    printf("recv: copyin failed\n");
+    release(&netlock);
+    return -1;
+  }
+
+  //copy sport stored kernel buffer userspace sport, so use copyout
+  if(copyout(p->pagetable, sport, (char *)&(buffer_ring[bindPortIndex].packets[head].sport), 2) < 0){
+    printf("recv: copyin failed\n");
+    release(&netlock);
+    return -1;
+  }
+
+  uint64 result = 0; //num of bytes copied
+  if (maxlen <= buffer_ring[bindPortIndex].packets[head].len) {
+    result = maxlen;
+    //copy buffer from kernel to userspace, so use copyout
+    if(copyout(p->pagetable, buf, buffer_ring[bindPortIndex].packets[head].buf, result) < 0){
+      printf("recv: copyin failed\n");
+      release(&netlock);
+      return -1;
+    }
+  }
+  else {
+    result = buffer_ring[bindPortIndex].packets[head].len;
+    //copy buffer from kernel to userspace, so use copyout
+    if(copyout(p->pagetable, buf, buffer_ring[bindPortIndex].packets[head].buf, result) < 0){
+      printf("recv: copyin failed, less than maxLen\n");
+      release(&netlock);
+      return -1;
+    }
+  }
+  //free packets that have been copied over or have been dropped.
+  //address to kfree must be alinged
+  uint64 addr = (uint64)buffer_ring[bindPortIndex].packets[head].buf;
+  kfree((void *)PGROUNDDOWN(addr));
+  buffer_ring[bindPortIndex].packets[head].buf = 0;
+  buffer_ring[bindPortIndex].packets[head].len = 0;
+  buffer_ring[bindPortIndex].packets[head].sport = 0;
+  buffer_ring[bindPortIndex].packets[head].sip = 0;
+  buffer_ring[bindPortIndex].head = (head + 1) % NUM_OF_PACKETS;
+
+  release(&netlock);
+  return result;
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
@@ -188,10 +319,47 @@ ip_rx(char *buf, int len)
     printf("ip_rx: received an IP packet\n");
   seen_ip = 1;
 
-  //
-  // Your code here.
-  //
-  
+  //check if packet is udp and port is bind else reject it
+  struct eth *eth = (struct eth *) buf;
+  struct ip *ip = (struct ip *)(eth + 1);
+  if (ip->ip_p != IPPROTO_UDP) {
+    return;
+  }
+
+  acquire(&netlock);
+  struct udp *udp = (struct udp *)(ip + 1);
+  int udp_dport = ntohs(udp->dport);
+  if (!isPortBind(udp_dport)) {
+    //free pages allocated for payload from ports the are not binded.
+    kfree((void*)buf);
+    release(&netlock);
+    return;
+  }
+
+  //save the packet where receive can find it.
+  int bindPortIndex = getBindPortIndex(udp_dport);
+  int tail = buffer_ring[bindPortIndex].tail;
+  printf("ip_rx: dport = %d, sport = %d\n", udp_dport, ntohs(udp->sport));
+  if (((tail + 1) % NUM_OF_PACKETS) == buffer_ring[bindPortIndex].head){
+    //buffer is full we cannot save no more
+    //we are waiting for recv to consume, hence drop the remaining packets
+    release(&netlock);
+    return;
+  }
+
+  //store the payload in the buffer for the respective port
+  int payloadSize = ntohs(udp->ulen) - sizeof(struct udp);
+  char *payload = (char *)(udp + 1);
+  buffer_ring[bindPortIndex].packets[tail].buf = payload;
+  buffer_ring[bindPortIndex].packets[tail].len = payloadSize;
+  buffer_ring[bindPortIndex].packets[tail].sport = ntohs(udp->sport);
+  buffer_ring[bindPortIndex].packets[tail].sip = ntohl(ip->ip_src);
+  buffer_ring[bindPortIndex].tail = (tail + 1) % NUM_OF_PACKETS;
+
+  //wake up the processes waiting of packets for this port
+  wakeup((void *)&(buffer_ring[bindPortIndex]));
+  release(&netlock);
+  return;
 }
 
 //
