@@ -124,29 +124,44 @@ release(struct spinlock *lk)
 static void
 read_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
+  for(;;) {
+    //if both writer and reader is executing, both increment readers by 1, writersWaiting by 1
+    //so either one will succeed but not both.
+    __atomic_add_fetch(&rwlk->readers, 1, __ATOMIC_SEQ_CST);
+    //if writers are waiting readers must wait
+    if (__atomic_load_n(&rwlk->writersWaiting, __ATOMIC_SEQ_CST) == 0) {
+       break;
+    }
+    __atomic_sub_fetch(&rwlk->readers, 1, __ATOMIC_SEQ_CST);
+  }
 }
 
 static void
 read_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  release(&rwlk->l);
+  __atomic_sub_fetch(&rwlk->readers, 1, __ATOMIC_SEQ_CST);
 }
 
 static void
 write_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
+  __atomic_add_fetch(&rwlk->writersWaiting, 1, __ATOMIC_SEQ_CST);
+  acquire(&rwlk->writeLock);
+  //writeLock is being used becuase I want allow only that writer to update writerHold which has seen the while condition fail
+  //and this needs to happen for one writer at a time, without writeLock it may happen that
+  //both writers see condition of while fail and both might increment it writerhold together.
+  //so writeLock is used to that only one writer can see the conditon of while fail and update writerholds.
+  while (__atomic_load_n(&rwlk->writerHolds, __ATOMIC_SEQ_CST) == 1 ||
+    __atomic_load_n(&rwlk->readers, __ATOMIC_SEQ_CST) != 0);
+  __atomic_store_n(&rwlk->writerHolds, 1, __ATOMIC_SEQ_CST);
+  release(&rwlk->writeLock);
 }
 
 static void
 write_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  release(&rwlk->l);
+  __atomic_store_n(&rwlk->writerHolds, 0, __ATOMIC_SEQ_CST);
+  __atomic_sub_fetch(&rwlk->writersWaiting, 1, __ATOMIC_SEQ_CST);
 }
 
 void
@@ -181,7 +196,10 @@ void
 initrwlock(struct rwspinlock *rwlk)
 {
   // Replace this with your implementation.
-  initlock(&rwlk->l, "rwlk");
+  initlock(&rwlk->writeLock, "rwlkw");
+  rwlk->readers = 0;
+  rwlk->writersWaiting = 0;
+  rwlk->writerHolds = 0;
 }
 
 // Test rwspinlock implementation.
