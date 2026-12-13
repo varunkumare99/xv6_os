@@ -439,7 +439,43 @@ bmap(struct inode *ip, uint bn)
     brelse(bp);
     return addr;
   }
+  bn -= NINDIRECT;
 
+  if (bn < NDOUBLYINDIRECT) {
+    //Load first doubly indirect block, allocation if necessary
+    //index at addrs[12]
+    if((addr = ip->addrs[NDIRECT+1]) == 0) {
+      addr = balloc(ip->dev);
+      if (addr == 0)
+        return 0;
+      ip->addrs[NDIRECT+1] = addr;
+    }
+    //first block is loaded
+    bp = bread(ip->dev, addr);
+    a = (uint *)bp->data;
+    if ((addr = a[bn/256]) == 0) {
+      addr = balloc(ip->dev);
+      if(addr) {
+        a[bn/256] = addr;
+        log_write(bp);
+      }
+    }
+    brelse(bp);
+    //fetch the second level table
+    //256 address can be stored in a block
+    //NINDIRECT is 256
+    bp = bread(ip->dev, addr);
+    a = (uint *)bp->data;
+    if ((addr = a[bn%NINDIRECT]) == 0) {
+      addr = balloc(ip->dev);
+      if (addr) {
+        a[bn%NINDIRECT] = addr;
+        log_write(bp);
+      }
+    }
+    brelse(bp);
+    return addr;
+  }
   panic("bmap: out of range");
 }
 
@@ -449,8 +485,8 @@ void
 itrunc(struct inode *ip)
 {
   int i, j;
-  struct buf *bp;
-  uint *a;
+  struct buf *bp, *bp1;
+  uint *a, *b;
 
   for(i = 0; i < NDIRECT; i++){
     if(ip->addrs[i]){
@@ -469,6 +505,32 @@ itrunc(struct inode *ip)
     brelse(bp);
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+
+  if(ip->addrs[NDIRECT+1]) {
+    //first read the top DOUBLY INDIRECT block
+    bp = bread(ip->dev, ip->addrs[NDIRECT+1]);
+    a = (uint*)bp->data;
+    //read the first level of address blocks
+    for(j = 0; j < NINDIRECT; j++){
+      if(a[j]) {
+        bp1 = bread(ip->dev, a[j]);
+        b = (uint*)bp1->data;
+        //read the second level of address blocks
+        for (i = 0; i < NINDIRECT; i++) {
+          //free the data block
+          if(b[i])
+            bfree(ip->dev, b[i]);
+        }
+        //free the second level address blocks
+        brelse(bp1);
+        bfree(ip->dev, a[j]);
+      }
+    }
+    //free the first level address block
+    brelse(bp);
+    bfree(ip->dev, ip->addrs[NDIRECT+1]);
+    ip->addrs[NDIRECT+1] = 0;
   }
 
   ip->size = 0;

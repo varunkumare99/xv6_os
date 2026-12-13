@@ -341,6 +341,45 @@ sys_open(void)
     return -1;
   }
 
+  if(ip->type == T_SYMLINK && !(omode & O_NOFOLLOW)){
+    //read the inode and fetch the target inode at target
+    char name[DIRSIZ];
+    if(readi(ip, 0, (uint64)name, 0, DIRSIZ) < 0) {
+      iunlockput(ip);
+      end_op();
+      return -1;
+    }
+
+    //FOLLOW the target till you find a non-symlink file
+    uint i = 0;
+    while(i < 10) {
+      iunlockput(ip);
+      if((ip = namei(name)) == 0){
+        end_op();
+        return -1;
+      }
+      ilock(ip);
+      if (ip->type != T_SYMLINK){
+        //found a non-symlink file, so break
+        break;
+      }
+      //read the target path from symlink
+      if(readi(ip, 0, (uint64)name, 0, DIRSIZ) < 0) {
+        iunlockput(ip);
+        end_op();
+        return -1;
+      }
+      i++;
+    }
+    //If the links form a cycle, you must return an error code
+    //max check of 10 levels
+    if (i >= 10) {
+        iunlockput(ip);
+        end_op();
+        return -1;
+    }
+  }
+
   if((f = filealloc()) == 0 || (fd = fdalloc(f)) < 0){
     if(f)
       fileclose(f);
@@ -501,5 +540,34 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+uint64
+sys_symlink(void)
+{
+  char target[MAXPATH], path[MAXPATH];
+  struct inode *ip;
+
+  if(argstr(0, target, MAXPATH) < 0 || argstr(1, path, MAXPATH) < 0)
+    return -1;
+
+  //create SYMLINK at path ie an inode is created
+  begin_op();
+  ip = create(path, T_SYMLINK, 0, 0);
+  if(ip == 0){
+    end_op();
+    return -1;
+  }
+
+  //write the target path in the data block of inode of symlink
+  uint targetPathLen = strlen(target);
+  if(writei(ip, 0, (uint64)target, 0, targetPathLen) != targetPathLen) {
+    end_op();
+    return -1;
+  }
+
+  iunlockput(ip);
+  end_op();
   return 0;
 }
